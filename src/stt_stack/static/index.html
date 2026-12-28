@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>stt-stack · streaming speech to text</title>
+<style>
+ body{font-family:system-ui,sans-serif;margin:1.2rem auto;padding:0 1rem;max-width:900px;background:#111;color:#eee}
+ button,select{background:#222;color:#eee;border:1px solid #444;border-radius:6px;padding:.4rem .7rem;cursor:pointer}
+ #mic{font-size:1.25rem;padding:.85rem 2rem;border-radius:999px;border:0;background:#2a6;color:#fff}
+ #mic.on{background:#c33}#mic:disabled{opacity:.4}
+ .dot{display:inline-block;width:.7em;height:.7em;border-radius:50%;background:#777;margin-right:.35em}
+ .ok{background:#2c6}.bad{background:#c33}.warn{background:#ca3}
+ .bar{display:flex;gap:.8rem;align-items:center;flex-wrap:wrap;margin:.7rem 0}
+ #partial{min-height:3em;padding:.6rem;border:1px dashed #555;border-radius:8px;color:#9cf;margin:.7rem 0}
+ #partial.prov{font-style:italic;opacity:.85}
+ .final{padding:.5rem .7rem;border-left:3px solid #2a6;margin:.4rem 0;background:#1c1c1c;border-radius:4px}
+ .final .pp{color:#fd8;margin-top:.25rem}
+ small,.muted{color:#888} .lvl{min-width:8em;font-family:monospace}
+</style></head><body>
+<h2>stt-stack <small>· live partials + final re-decode</small></h2>
+<div class="bar"><span><span id="hdot" class="dot"></span><span id="htxt">connecting…</span></span></div>
+<div class="bar">
+  <label>model <select id="model"></select></label>
+  <label>post <select id="post"></select></label>
+  <button id="mic" disabled>🎤 Listen</button>
+  <small class="lvl" id="lvl"></small>
+</div>
+<small class="muted">Speak, then press Stop. Partials are provisional; the final line replaces them when you stop.</small>
+<div id="partial"></div>
+<div id="finals"></div>
+<script>
+const $=id=>document.getElementById(id), esc=s=>(s??'').toString().replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+const base=location.pathname.replace(/[^/]*$/,''), wsBase=(location.protocol==='https:'?'wss:':'ws:')+'//'+location.host+base+'ws';
+let MODELS=[], POSTS=[], ws=null, micOn=false, cap=null;
+
+async function health(){
+  try{
+    const j=await (await fetch(base+'health',{cache:'no-store'})).json();
+    $('hdot').className='dot ok';
+    const dev=j.device==='cuda'?`CUDA ${j.device_info.name||''} · VRAM free ${j.device_info.vram_free_mib}/${j.device_info.vram_total_mib} MiB`:'CPU';
+    $('htxt').textContent=`${dev} · loaded: ${(j.loaded||[]).join(', ')||'none'}${j.loading?' · loading '+j.loading:''} · sessions ${j.active_sessions}/${j.max_sessions}`;
+  }catch(e){$('hdot').className='dot bad';$('htxt').textContent='server unreachable'}
+}
+setInterval(health,4000);
+
+async function meta(){
+  const j=await (await fetch(base+'api/models',{cache:'no-store'})).json();
+  MODELS=j.models;POSTS=j.post;
+  const curM=$('model').value||j.default_model||'hybrid', curP=$('post').value||j.default_post||'raw';
+  $('model').innerHTML=`<option value="hybrid">hybrid — ${esc(j.hybrid.live)} partials + ${esc(j.hybrid.final)} final</option>`+
+    MODELS.map(m=>`<option value="${m.key}">${esc(m.label)} [${m.mode}]</option>`).join('');
+  $('model').value=[...$('model').options].some(o=>o.value===curM)?curM:'hybrid';
+  $('post').innerHTML=POSTS.map(p=>`<option value="${p.key}" ${p.available===false?'disabled':''}>${esc(p.label)}${p.available===false?' (needs llama-server)':''}</option>`).join('');
+  $('post').value=[...$('post').options].some(o=>o.value===curP)?curP:'raw';
+}
+function wsUrl(){return `${wsBase}?model=${encodeURIComponent($('model').value)}&post=${encodeURIComponent($('post').value)}`}
+let wsReady=false;
+function setStatus(text,bad){ if(bad){$('hdot').className='dot bad';$('htxt').textContent=text} }
+function connect(){
+  if(ws&&ws.readyState<=1)return ws;
+  ws=new WebSocket(wsUrl());ws.binaryType='arraybuffer';
+  ws.onopen=()=>{$('hdot').className='dot warn';$('htxt').textContent='loading model…'};
+  ws.onclose=()=>{wsReady=false;ws=null;$('mic').disabled=true;setStatus('disconnected – retrying',true);setTimeout(()=>{connect()},2500)};
+  ws.onmessage=ev=>{
+    const m=JSON.parse(ev.data);
+    if(m.type==='loading'){$('hdot').className='dot warn';$('htxt').textContent=`loading ${m.model} (~${m.est_mib} MiB)…`}
+    else if(m.type==='ready'){wsReady=true;$('mic').disabled=false;$('hdot').className='dot ok';$('htxt').textContent=`${m.label||m.model} ready (${m.device||''})`;health()}
+    else if(m.type==='started'){$('partial').textContent='…listening';$('partial').classList.add('prov')}
+    else if(m.type==='partial'){$('partial').classList.add('prov');$('partial').textContent=m.text||''}
+    else if(m.type==='final'){
+      $('partial').textContent='';$('partial').classList.remove('prov');
+      const d=document.createElement('div');d.className='final';
+      d.innerHTML=`${esc(m.text)||'<i>(empty)</i>'}${m.post?`<div class="pp">✎ ${esc(m.post.text)} <small>[${esc(m.post.mode)} ${m.post.ms} ms${m.post.guard&&m.post.guard!=='ok'?' · '+esc(m.post.guard):''}]</small></div>`:''}`+
+        `<small>${m.audio_s??'?'}s audio · stop→final ${m.stop_to_final_ms??'?'} ms${m.model?' · '+esc(m.model):''}</small>`;
+      $('finals').prepend(d);
+    }
+    else if(m.type==='error'){setStatus('error: '+m.message,true)}
+  };
+  return ws;
+}
+$('model').onchange=()=>{if(ws){ws.onclose=null;ws.close();ws=null;wsReady=false}$('mic').disabled=true;connect()};
+$('post').onchange=()=>{if(ws&&ws.readyState===1&&!micOn)ws.send(JSON.stringify({type:'post',post:$('post').value}))};
+
+// ---- microphone capture: resample to 16 kHz s16le mono with an AudioWorklet
+const worklet=`class Cap extends AudioWorkletProcessor{constructor(){super();this.r=sampleRate/16000;this.acc=[];this.pos=0}
+process(inp){const ch=inp[0][0];if(!ch)return true;let out=[];while(this.pos<ch.length){const i=Math.floor(this.pos),f=this.pos-i;const a=ch[i],b=i+1<ch.length?ch[i+1]:a;out.push(a+(b-a)*f);this.pos+=this.r}
+ this.pos-=ch.length;for(const v of out)this.acc.push(v);
+ if(this.acc.length>=1600){const b=new Int16Array(this.acc.length);let pk=0;for(let i=0;i<b.length;i++){const s=Math.max(-1,Math.min(1,this.acc[i]));pk=Math.max(pk,Math.abs(s));b[i]=s*32767}
+  this.port.postMessage({pcm:b.buffer,pk},[b.buffer]);this.acc=[]}return true}}registerProcessor('cap',Cap);`;
+async function capStart(onPcm){
+  const stream=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
+  const ctx=new AudioContext();await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([worklet],{type:'application/javascript'})));
+  const src=ctx.createMediaStreamSource(stream),node=new AudioWorkletNode(ctx,'cap');
+  node.port.onmessage=e=>{onPcm(e.data.pcm);$('lvl').textContent='level '+'▮'.repeat(Math.round(e.data.pk*20))};
+  src.connect(node);cap={stream,ctx,src,node};
+}
+function capStop(){if(!cap)return;try{cap.src.disconnect();cap.node.disconnect();cap.stream.getTracks().forEach(t=>t.stop());cap.ctx.close()}catch(e){}cap=null;$('lvl').textContent='';}
+async function startMic(){
+  const sock=connect();
+  await new Promise(res=>{if(sock.readyState===1)return res();sock.addEventListener('open',res,{once:true})});
+  sock.send(JSON.stringify({type:'start',model:$('model').value,post:$('post').value}));
+  await capStart(buf=>{if(micOn&&ws&&ws.readyState===1)ws.send(buf)});
+  micOn=true;$('mic').classList.add('on');$('mic').textContent='⏹ Stop';
+}
+function stopMic(){
+  micOn=false;$('mic').classList.remove('on');$('mic').textContent='🎤 Listen';
+  if(ws&&ws.readyState===1)ws.send(JSON.stringify({type:'stop'}));capStop();
+}
+$('mic').onclick=()=>micOn?stopMic():startMic().catch(e=>alert('mic: '+e));
+
+(async()=>{await meta();connect();health()})();
+</script></body></html>

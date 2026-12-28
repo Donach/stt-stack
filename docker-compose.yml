@@ -1,0 +1,27 @@
+services:
+  cpu:
+    build:
+      context: .
+      args:
+        TORCH_INDEX: https://download.pytorch.org/whl/cpu
+    ports:
+      - "8766:8766"
+    volumes:
+      - stt-data:/data
+
+  gpu:
+    profiles: ["gpu"]
+    build:
+      context: .
+      args:
+        TORCH_INDEX: https://download.pytorch.org/whl/cu124
+    environment:
+      STT_DEVICE: cuda
+    ports:
+      - "8766:8766"
+    volumes:
+      - stt-data:/data
+    gpus: all
+
+volumes:
+  stt-data:
